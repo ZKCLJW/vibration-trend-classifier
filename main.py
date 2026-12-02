@@ -292,6 +292,65 @@ def solve(timestamps, values):
             if best_spike is None or sse < best_spike[0]:
                 best_spike = (sse, k, e, d)
 
+    # --- decaying spike ---------------------------------------------------
+    # A spike that recovers gradually (exponential decay from the peak to
+    # a level still above baseline but well below the peak) is fit badly
+    # by the constant-block model and loses to a plain step.  Fit
+    # level + A*exp(-(t-tk)/tau) on the post-onset bins over a small tau
+    # grid; with g_i = exp(-bt_i/tau) the onset dependence factors out of
+    # the basis, so weighted prefix sums still give O(1) segment fits.
+    # The candidate joins the spike family only when the fitted recovered
+    # level is at most 0.45x the peak gain (same recovery bar as the
+    # block model), and it must still beat step/rise by the usual 0.80x.
+    best_decay = None  # (sse, k, e, d_peak)
+    for tau in (1.5, 3.0, 6.0, 12.0):
+        gg = [math.exp(-bt[i] / tau) for i in range(B)]
+        pw = [0.0] * (B + 1)
+        pg = [0.0] * (B + 1)
+        pgg = [0.0] * (B + 1)
+        pgy = [0.0] * (B + 1)
+        for i in range(B):
+            pw[i + 1] = pw[i] + bw[i]
+            pg[i + 1] = pg[i] + bw[i] * gg[i]
+            pgg[i + 1] = pgg[i] + bw[i] * gg[i] * gg[i]
+            pgy[i + 1] = pgy[i] + bw[i] * gg[i] * by[i]
+        for k in range(4, B - 8):
+            pre = P.seg_mean(0, k)
+            w = pw[B] - pw[k]
+            sg = pg[B] - pg[k]
+            sgg = pgg[B] - pgg[k]
+            sy = P.y[B] - P.y[k]
+            sgy = pgy[B] - pgy[k]
+            syy = P.yy[B] - P.yy[k]
+            den = w * sgg - sg * sg
+            if den <= 1e-12:
+                continue
+            bcoef = (w * sgy - sg * sy) / den
+            if bcoef <= 0:
+                continue
+            acoef = (sy - bcoef * sg) / w
+            # fitted values live in the g basis: fit_i = acoef + bcoef*gg[i],
+            # so the peak (at bin k) is acoef + bcoef*gg[k]
+            d_pk = acoef + bcoef * gg[k] - pre
+            if d_pk < max(thresh, 0.25):
+                continue
+            if acoef - pre > 0.45 * d_pk:
+                continue
+            e = None
+            for i in range(k + 1, B - 3):
+                if acoef + bcoef * gg[i] <= pre + 0.5 * d_pk:
+                    e = i
+                    break
+            if e is None:
+                continue
+            sse_lin = syy - acoef * sy - bcoef * sgy
+            sse = P.seg_const_sse(0, k) + (sse_lin if sse_lin > 0.0 else 0.0)
+            if best_decay is None or sse < best_decay[0]:
+                best_decay = (sse, k, e, d_pk)
+    if best_decay is not None and (best_spike is None
+                                   or best_decay[0] < best_spike[0]):
+        best_spike = best_decay
+
     # --- choose ------------------------------------------------------------------
     # A rise or a spike must fit *dramatically* better than a plain step;
     # otherwise the simpler persistent-level explanation wins.
