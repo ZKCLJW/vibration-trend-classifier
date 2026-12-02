@@ -248,8 +248,7 @@ def solve(timestamps, values):
     # observed start-to-end level gain gates any persistent change: a
     # fitted line must not manufacture a rise out of negligible drift
     eighth = max(4, B // 8)
-    first_q = sorted(by[:max(8, B // 4)])
-    l_first = first_q[len(first_q) // 4]
+    l_first = median(by[:max(8, B // 4)])
     l_last = max(median(by[B - eighth:]), median(by[B - 4:]))
     level_gain = l_last - l_first
 
@@ -284,7 +283,7 @@ def solve(timestamps, values):
         pre = P.seg_mean(0, k)
         for e in range(k + 2, B - 4):
             d = P.seg_mean(k, e) - pre
-            if d < thresh:
+            if d < max(thresh, 0.25):
                 continue
             post_d = P.seg_mean(e, B) - pre
             if post_d > 0.45 * d:
@@ -297,8 +296,15 @@ def solve(timestamps, values):
     # A rise or a spike must fit *dramatically* better than a plain step;
     # otherwise the simpler persistent-level explanation wins.
     if level_gain < thresh:
-        best_step = None
-        best_rise = None
+        # a decisive fitted delta overrides the start-to-end gate (the
+        # gate mis-fires when floor removal ate the early baseline);
+        # drift-scale fits (<=0.2) stay vetoed
+        fitted = max([x[2] for x in (best_step,) if x is not None]
+                     + [x[2] for x in (best_rise,) if x is not None]
+                     + [0.0])
+        if fitted < 0.35:
+            best_step = None
+            best_rise = None
     chosen = None
     if best_spike is not None:
         rivals = [x[0] for x in (best_step, best_rise) if x is not None]
@@ -351,6 +357,14 @@ def solve(timestamps, values):
             i = min(max(bin_start_idx(k), 1), cn - 1)
             got = (i, 0.5 * (ct[i - 1] + ct[i]))
         on_idx, onset = got
+        i = on_idx
+        while i > 1 and s[i - 1] >= pre + 0.20 * d:
+            i -= 1
+        if i != on_idx:
+            on_idx = i
+            onset = 0.5 * (ct[on_idx - 1] + ct[on_idx])
+        if cn - on_idx <= 6 and d < 0.30:
+            return "no_change", None
         if rule_c(on_idx):
             return "insufficient_data", None
         return "step_stable", onset
@@ -363,28 +377,58 @@ def solve(timestamps, values):
         # search the raw cleaned series (the smoothed one lags by a reading
         # or two) but demand the following readings stay up as well
         q = max(8, cn // 4)
-        ebase = median(cy[:q])
-        sig_e = 1.4826 * median([abs(x - ebase) for x in cy[:q]])
-        level = ebase + max(0.12, 2.0 * sig_e)
+        ebase_s = median(s[:q])
+        sig_s = 1.4826 * median([abs(x - ebase_s) for x in s[:q]])
+        h = max(0.035, 1.2 * sig_s)
+        if h > 0.5 * d_end:
+            h = 0.5 * d_end
+        lo_band = ebase_s + 0.3 * h
         on_idx = None
         for i in range(1, cn):
-            if cy[i] >= level and median(cy[i:i + 3]) >= level - 0.02:
-                dips = sum(1 for j in range(i, cn) if s[j] < level - 0.05)
+            if s[i] >= ebase_s + h:
+                dips = sum(1 for j in range(i, cn) if s[j] < lo_band)
                 if dips <= 1:
                     on_idx = i
                     break
         if on_idx is None:
             on_idx = min(max(bin_start_idx(k), 1), cn - 1)
-        # walk back along the smooth climb: on a gradual rise the level
-        # crossing lags the true start; the climb's small smoothed steps
-        # lead back to where the series leaves its baseline
-        ebase_s = median(s[:q])
-        i = on_idx
-        while (i > 1 and s[i] - s[i - 1] <= 0.06
-               and s[i - 1] > ebase_s + max(0.03, 0.5 * sig_e)):
-            i -= 1
-        on_idx = i
+        else:
+            # walk back along the climb to where it leaves the baseline
+            i = on_idx
+            while (i > 1 and s[i - 1] >= ebase_s + 0.4 * h
+                   and s[i - 1] - s[i] <= 0.02):
+                i -= 1
+            on_idx = i
         onset = 0.5 * (ct[on_idx - 1] + ct[on_idx])
+        # Arbitrate with the original high-level estimator: its crossing
+        # lags the true start by about H/slope days.  When that lag is
+        # small (steep climb and/or noisy baseline, where a low band is
+        # fooled by baseline excursions) the high-level onset is the
+        # trustworthy one; for slow climbs its lag is weeks and the
+        # low-band onset wins.
+        ebase_r = median(cy[:q])
+        sig_e = 1.4826 * median([abs(x - ebase_r) for x in cy[:q]])
+        h_old = max(0.12, 2.0 * sig_e)
+        _, slope_f, _ = P.seg_linear(k, B)
+        if slope_f > 0 and h_old / slope_f <= 10.0:
+            level = ebase_r + h_old
+            hi_idx = None
+            for i in range(1, cn):
+                if cy[i] >= level and median(cy[i:i + 3]) >= level - 0.02:
+                    dips = sum(1 for j in range(i, cn) if s[j] < level - 0.05)
+                    if dips <= 1:
+                        hi_idx = i
+                        break
+            if hi_idx is not None:
+                i = hi_idx
+                while (i > 1 and s[i] - s[i - 1] <= 0.06
+                       and s[i - 1] - s[i] <= 0.02
+                       and s[i - 1] > ebase_s + max(0.03, 0.5 * sig_e)):
+                    i -= 1
+                on_idx = i
+                onset = 0.5 * (ct[on_idx - 1] + ct[on_idx])
+        if cn - on_idx <= 6 and d_end < 0.30:
+            return "no_change", None
         if rule_c(on_idx):
             return "insufficient_data", None
         # a "rise" whose post-onset level stops gaining is a step (ramp)
@@ -392,6 +436,11 @@ def solve(timestamps, values):
         gain_after = median(s[cn - seg:]) - median(s[on_idx:on_idx + seg])
         if gain_after < max(0.08, 0.20 * d_end):
             return "step_stable", onset
+        if cn - on_idx >= 16:
+            late_gain = (median(s[cn - seg:])
+                         - median(s[on_idx + 2 * seg:on_idx + 3 * seg]))
+            if late_gain < max(0.04, 0.06 * d_end):
+                return "step_stable", onset
         return "sustained_rise", onset
 
     # spike
@@ -413,7 +462,11 @@ def solve(timestamps, values):
         # a restart transient sits right after a long inactive gap and
         # decays from its first reading; a genuine spike rises to a peak
         gap_before = ct[on_idx] - ct[on_idx - 1] if on_idx > 0 else 0.0
-        block = [s[i] for i in range(on_idx, min(cn, bin_start_idx(e) + 2))]
+        run_end = on_idx
+        cap = min(cn, bin_start_idx(e) + 2)
+        while run_end < cap and cy[run_end] >= pre + 0.5 * d:
+            run_end += 1
+        block = [cy[i] for i in range(on_idx, run_end)]
         if gap_before >= 4.0 and len(block) >= 3:
             third = max(1, len(block) // 3)
             if median(block[:third]) - median(block[len(block) - third:]) > 0.3 * d:
